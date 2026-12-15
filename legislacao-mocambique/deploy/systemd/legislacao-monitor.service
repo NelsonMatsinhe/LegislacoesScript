@@ -1,0 +1,15 @@
+[Unit]
+Description=Monitor de Legislacao de Mocambique
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/legislacao-mocambique
+EnvironmentFile=-%h/legislacao-mocambique/.env
+ExecStart=%h/legislacao-mocambique/.venv/bin/python %h/legislacao-mocambique/main.py monitor --interval 3600 --pages 8
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

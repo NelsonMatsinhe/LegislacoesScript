@@ -1,0 +1,392 @@
+{
+  "sources": [
+    {
+      "id": "inm",
+      "name": "Imprensa Nacional",
+      "url": "https://www.inm.gov.mz/pt-br/bulletin",
+      "kind": "inm",
+      "enabled": true,
+      "authority": "primaria",
+      "notes": "Boletim da Republica, series I-III"
+    },
+    {
+      "id": "bancomoc",
+      "name": "Banco de Mocambique",
+      "url": "https://www.bancomoc.mz/pt/o-banco/normativos/",
+      "kind": "bancomoc",
+      "enabled": true,
+      "authority": "oficial",
+      "notes": "Leis, decretos, avisos, circulares"
+    },
+    {
+      "id": "parlamento",
+      "name": "Assembleia da Republica",
+      "url": "https://www.parlamento.mz/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "notes": "Portal; varredura de PDFs publicos"
+    },
+    {
+      "id": "governo",
+      "name": "Portal do Governo",
+      "url": "https://www.portaldogoverno.gov.mz/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "notes": "Corrige URLs localhost publicadas no HTML; descoberta pública de documentos",
+      "url_rewrites": {
+        "http://localhost/portaldogoverno/": "https://portaldogoverno.gov.mz/"
+      }
+    },
+    {
+      "id": "maefp",
+      "name": "MAEFP",
+      "url": "https://maefp.gov.mz/?page_id=186",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "notes": "Legislacao/Documentos"
+    },
+    {
+      "id": "at",
+      "name": "Autoridade Tributaria",
+      "url": "https://www.at.gov.mz/legislacao",
+      "kind": "at",
+      "enabled": true,
+      "authority": "oficial",
+      "notes": "API pública /api/documents?root=LEGISLAÇÃO"
+    },
+    {
+      "id": "inss",
+      "name": "INSS",
+      "url": "https://www.inss.gov.mz/legislacao/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "notes": "Legislacao"
+    },
+    {
+      "id": "minec",
+      "name": "MINEC",
+      "url": "https://minec.gov.mz/legislacao/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "notes": "Legislacao"
+    },
+    {
+      "id": "mireme",
+      "name": "MIREME",
+      "url": "https://mireme.gov.mz/documentos/legislacao/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "notes": "Legislacao recursos minerais/energia"
+    },
+    {
+      "id": "anarme",
+      "name": "ANARME",
+      "url": "https://anarme.gov.mz/diplomas/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "notes": "Diplomas/regulacao",
+      "extra_pages": [
+        "/legislacao-nacional/"
+      ],
+      "max_depth": 2
+    },
+    {
+      "id": "misau",
+      "name": "MISAU",
+      "url": "https://www.misau.gov.mz/",
+      "kind": "generic",
+      "enabled": false,
+      "authority": "oficial",
+      "notes": "Portal saude; ativar quando houver secao de legislacao"
+    },
+    {
+      "id": "mta",
+      "name": "MTA",
+      "url": "https://www.mta.gov.mz/",
+      "kind": "generic",
+      "enabled": false,
+      "authority": "oficial",
+      "notes": "Portal; ativar quando houver secao de legislacao"
+    },
+    {
+      "id": "ts-legislacao",
+      "name": "Tribunal Supremo - Legislacao",
+      "url": "https://www.ts.gov.mz/legislacao/",
+      "kind": "wordpress",
+      "enabled": true,
+      "authority": "oficial",
+      "notes": "API REST pública para páginas e anexos PDF; confirma ano no cabeçalho"
+    },
+    {
+      "id": "ts-documentos",
+      "name": "Tribunal Supremo - Documentos",
+      "url": "https://www.ts.gov.mz/document-library/",
+      "kind": "wordpress",
+      "enabled": false,
+      "authority": "oficial",
+      "notes": "API REST pública para páginas e anexos PDF; confirma ano no cabeçalho"
+    },
+    {
+      "id": "cconstitucional",
+      "name": "Conselho Constitucional",
+      "url": "https://cconstitucional.org.mz/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "notes": "Jurisprudencia/legislacao relacionada",
+      "extra_pages": [
+        "/lei-organica/",
+        "/lei-eleitoral/",
+        "/outra-legislacao/",
+        "/deliberacoes/"
+      ]
+    },
+    {
+      "id": "apiex",
+      "name": "APIEX",
+      "url": "https://pt.apiex.gov.mz/legislacao/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "notes": "Legislacao investimento"
+    },
+    {
+      "id": "faolex",
+      "name": "FAOLEX",
+      "url": "https://www.fao.org/faolex/",
+      "kind": "manual",
+      "enabled": false,
+      "authority": "secundaria",
+      "notes": "Base internacional; pode exigir acesso/termos especificos"
+    },
+    {
+      "id": "natlex",
+      "name": "NATLEX ILO",
+      "url": "https://natlex.ilo.org/",
+      "kind": "manual",
+      "enabled": false,
+      "authority": "secundaria",
+      "notes": "Base internacional"
+    },
+    {
+      "id": "wipolex",
+      "name": "WIPO Lex",
+      "url": "https://www.wipo.int/wipolex/en/",
+      "kind": "manual",
+      "enabled": false,
+      "authority": "secundaria",
+      "notes": "Base internacional"
+    },
+    {
+      "id": "ecolex",
+      "name": "ECOLEX",
+      "url": "https://www.ecolex.org/",
+      "kind": "manual",
+      "enabled": false,
+      "authority": "secundaria",
+      "notes": "Base internacional"
+    },
+    {
+      "id": "refworld",
+      "name": "Refworld",
+      "url": "https://www.refworld.org/",
+      "kind": "manual",
+      "enabled": false,
+      "authority": "secundaria",
+      "notes": "Base internacional"
+    },
+    {
+      "id": "lexindicia",
+      "name": "LexIndicia",
+      "url": "https://lexindicia.com/",
+      "kind": "manual",
+      "enabled": false,
+      "authority": "secundaria",
+      "notes": "Agregador; verificar termos/licenca"
+    },
+    {
+      "id": "lawcodex",
+      "name": "LawCodex",
+      "url": "https://lawcodex.com/",
+      "kind": "manual",
+      "enabled": false,
+      "authority": "secundaria",
+      "notes": "Agregador; verificar termos/licenca"
+    },
+    {
+      "id": "loc",
+      "name": "Library of Congress",
+      "url": "https://www.loc.gov/collections/",
+      "kind": "manual",
+      "enabled": false,
+      "authority": "secundaria",
+      "notes": "Colecoes gerais; nao especifico de legislacao MZ"
+    },
+    {
+      "id": "mozlex",
+      "name": "MozLex - Tribunal Supremo",
+      "url": "https://mozlex.ts.gov.mz/",
+      "kind": "mozlex",
+      "enabled": true,
+      "authority": "oficial",
+      "max_depth": 2,
+      "notes": "Espelho do Boletim da República; API com prova de trabalho; PDFs por diploma"
+    },
+    {
+      "id": "inm-novo",
+      "name": "Imprensa Nacional - Portal novo",
+      "url": "https://www.imprensanacional.gov.mz/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "primaria",
+      "max_depth": 2
+    },
+    {
+      "id": "mjcr",
+      "name": "Ministério da Justiça, Assuntos Constitucionais e Religiosos",
+      "url": "https://www.mjcr.gov.mz/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "max_depth": 2
+    },
+    {
+      "id": "inami",
+      "name": "INAMI",
+      "url": "https://www.inami.gov.mz/",
+      "kind": "wordpress",
+      "enabled": true,
+      "authority": "oficial",
+      "max_depth": 2
+    },
+    {
+      "id": "inp",
+      "name": "INP",
+      "url": "https://www.inp.gov.mz/",
+      "kind": "wordpress",
+      "enabled": true,
+      "authority": "oficial",
+      "max_depth": 2
+    },
+    {
+      "id": "lexlink",
+      "name": "Lexlink Moçambique",
+      "url": "https://www.lexlink.eu/legislacao/mocambique",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "secundaria",
+      "max_depth": 2
+    },
+    {
+      "id": "inbr1mz",
+      "name": "INBR1MZ",
+      "url": "https://www.inbr1mz.com/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "secundaria",
+      "max_depth": 2
+    },
+    {
+      "id": "faolex-mz",
+      "name": "FAOLEX Moçambique",
+      "url": "https://faolex.fao.org/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "secundaria",
+      "extra_pages": [
+        "/search/en/?q=Mozambique"
+      ],
+      "max_depth": 2
+    },
+    {
+      "id": "incm",
+      "name": "INCM",
+      "url": "https://www.incm.gov.mz/sdm_categories/legislacao/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "max_depth": 2,
+      "extra_pages": [
+        "https://www.incm.gov.mz/sdm_categories/legislacao/page/2/"
+      ]
+    },
+    {
+      "id": "incm-consumidor",
+      "name": "INCM - Portal do Consumidor",
+      "url": "https://consumidor.incm.gov.mz/legislacao/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "max_depth": 2,
+      "extra_pages": []
+    },
+    {
+      "id": "intic",
+      "name": "INTIC",
+      "url": "https://intic.gov.mz/sectorial/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "max_depth": 2,
+      "extra_pages": [
+        "/mocambique-publica-no-boletim-da-republica-as-leis-da-seguranca-cibernetica-e-dos-crimes-ciberneticos/"
+      ]
+    },
+    {
+      "id": "mpd",
+      "name": "Ministério da Planificação e Desenvolvimento",
+      "url": "https://mpd.gov.mz/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "max_depth": 2,
+      "extra_pages": []
+    },
+    {
+      "id": "mef",
+      "name": "Ministério da Economia e Finanças",
+      "url": "https://www.mef.gov.mz/index.php/publicacoes/legislacao-dngrh",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "max_depth": 2,
+      "extra_pages": []
+    },
+    {
+      "id": "economia",
+      "name": "Ministério da Economia",
+      "url": "https://economia.gov.mz/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "max_depth": 2,
+      "extra_pages": []
+    },
+    {
+      "id": "telessaude",
+      "name": "Telessaúde Moçambique",
+      "url": "https://telessaude.gov.mz/reuniao-nacional-de-telessaude-2026/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "max_depth": 2,
+      "extra_pages": []
+    },
+    {
+      "id": "fdel",
+      "name": "Fundo de Desenvolvimento Económico Local",
+      "url": "https://fdel.gov.mz/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "max_depth": 2
+    }
+  ]
+}
