@@ -1,6 +1,7 @@
 import re, logging
 from urllib.parse import urljoin, urlsplit, urlunsplit
 import requests
+from ..http import SecurityChallenge, PortalUnavailable, RobotsDenied
 from bs4 import BeautifulSoup
 
 log=logging.getLogger(__name__)
@@ -60,6 +61,7 @@ class INMSource:
                         resp=self.client.get(endpoint,params=params)
                         self.url=endpoint
                         break
+                    except (SecurityChallenge,PortalUnavailable,RobotsDenied,requests.exceptions.SSLError): raise
                     except (requests.RequestException,RuntimeError) as exc: failure=exc
                 else: raise failure
                 found=parse_listing(resp.text,resp.url)
@@ -78,7 +80,7 @@ class INMSource:
             seen.update(fresh)
             page_added=0
             for it in found:
-                if (year and it['year']!=int(year)) or (series and it['series']!=series): continue
+                if (it.get('year') and int(it['year'])<2025) or (year and it['year']!=int(year)) or (series and it['series']!=series): continue
                 if it['detail_url'] in known:
                     continue
                 try:
@@ -87,6 +89,9 @@ class INMSource:
                         page_added+=1
                         continue
                     it['pdf_url'],it['description']=parse_detail(self.client.get(it['detail_url']).text,it['detail_url'])
+                except (SecurityChallenge,PortalUnavailable,RobotsDenied,requests.exceptions.SSLError):
+                    if items: return list(items.values())
+                    raise
                 except Exception as e:
                     log.warning('Detalhe INM %s: %s',it['detail_url'],e)
                 items[it['detail_url']]=it

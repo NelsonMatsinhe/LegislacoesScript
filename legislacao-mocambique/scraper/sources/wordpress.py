@@ -4,7 +4,8 @@ from html import unescape
 from urllib.parse import urljoin, urlsplit
 from bs4 import BeautifulSoup
 from .generic import parse_page_for_pdfs, _guess_year, _guess_series
-from ..utils import norm
+from ..utils import norm, safe_year
+from ..http import SecurityChallenge, PortalUnavailable, RobotsDenied
 
 log=logging.getLogger(__name__)
 
@@ -40,10 +41,13 @@ class WordPressSource:
             for page in response.json():
                 for item in parse_page_for_pdfs(page.get('content',{}).get('rendered',''),page.get('link') or self.url,source_name=self.name):
                     items[item['pdf_url']]=item
+        except (SecurityChallenge, PortalUnavailable, RobotsDenied):
+            raise
         except Exception as exc:
             log.warning('%s: página indisponível; tentar anexos públicos: %s',self.name,exc)
+        start=max(2025,safe_year(year or os.getenv('MIN_YEAR'),2025))
         for page in range(1,max(1,pages)+1):
-            response=self.client.get(root+'media',params={'after':f'{int(year or int(os.getenv('MIN_YEAR','2025')))}-01-01T00:00:00',
+            response=self.client.get(root+'media',params={'after':f'{start}-01-01T00:00:00',
                                       'mime_type':'application/pdf','per_page':100,'page':page})
             data=response.json()
             for item in parse_media(data,self.url):items.setdefault(item['pdf_url'],item)

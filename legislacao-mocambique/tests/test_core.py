@@ -7,10 +7,12 @@ import pymupdf as fitz
 import pytest
 
 @pytest.fixture(autouse=True)
-def clean_environment(monkeypatch):
+def clean_environment(monkeypatch,tmp_path):
+    monkeypatch.setenv("BASE_DIR",str(tmp_path))
     monkeypatch.setenv('MIN_YEAR','1900')
     monkeypatch.setenv('PDF_HEADER_OCR','0')
     monkeypatch.setenv('REQUEST_DELAY','0')
+    monkeypatch.setenv('REQUEST_JITTER','0')
     monkeypatch.setenv('RESPECT_ROBOTS','1')
 
 def valid_pdf(text='Documento de teste\n1 de Janeiro de 2026'):
@@ -260,10 +262,188 @@ def test_redirect_filename_encoding_recovery(monkeypatch):
         httpd.shutdown();httpd.server_close()
 
 
-def test_retry_after_is_bounded():
-    from scraper.http import BoundedRetry
+def test_retry_after_persists_across_runs(monkeypatch):
+    import requests
+    from scraper.http import Client, PortalUnavailable
+    monkeypatch.setenv('RESPECT_ROBOTS','0')
+    monkeypatch.setattr('scraper.http.time.time',lambda: 1000)
+    response = requests.Response()
+    response.status_code = 429
+    response.headers['Retry-After'] = '7200'
+    response._content = b''
+    response._content_consumed = True
+    client = Client()
+    monkeypatch.setattr(client.session_for('https://a.test'),'get',lambda *a, **kw:response)
+    with pytest.raises(PortalUnavailable):
+        client.get('https://a.test/1')
+    another = Client()
+    monkeypatch.setattr('scraper.http.time.time',lambda: 8199)
+    with pytest.raises(PortalUnavailable):
+        another.check_pause('https://a.test/2')
+    another.check_pause('https://b.test/1')
+    monkeypatch.setattr('scraper.http.time.time',lambda: 8201)
+    another.check_pause('https://a.test/2')
+
+
+def test_paused_portal_keeps_queue_and_releases_limit(tmp_path,monkeypatch):
+    from scraper.http import PortalUnavailable
+    db=Database(tmp_path/'test.db')
+    pipe=Pipeline(db,tmp_path)
+    for host,series in [('b','I'),('a','III'),('a','II')]:
+        url='https://'+host+'.test/'
+        sid=db.source_id(url,host,'generic')
+        db.upsert_publication(sid,dict(pdf_url=url+series,series=series,year=2026))
+    calls=[]
+    def download(url):
+        calls.append(url)
+        if 'a.test' in url: raise PortalUnavailable()
+        return valid_pdf(),{}
+    monkeypatch.setattr(pipe.client,'download',download)
+    assert pipe.download_pending(1)==1
+    assert calls==['https://a.test/III','https://b.test/I']
+    assert len(db.pending_downloads(5))==2
+
+
+def _rotation_queue(tmp_path):
+    db = Database(tmp_path/'queue.db')
+    for host in ('a','b'):
+        root = f'https://{host}.test/'
+        sid = db.source_id(root, host, 'generic')
+        for i in range(4):
+            db.upsert_publication(sid,dict(pdf_url=root+str(i),year=2026))
+    return Pipeline(db,tmp_path)
+
+
+def test_rotation_continues_after_restart(tmp_path,monkeypatch):
+    pipe = _rotation_queue(tmp_path)
+    calls = []
+    def download(url):
+        calls.append(url[8]+url[-1])
+        return valid_pdf(), {}
+    monkeypatch.setattr(pipe.client,'download',download)
+    assert pipe.download_pending(2,batch_size=2)==2
+    resumed = Pipeline(Database(tmp_path/'queue.db'),tmp_path)
+    monkeypatch.setattr(resumed.client,'download',download)
+    assert resumed.download_pending(6,batch_size=2)==6
+    assert calls == ['a0','a1','b0','b1','a2','a3','b2','b3']
+
+
+def test_skip_paused_hosts_continue_with_others(tmp_path,monkeypatch):
     from types import SimpleNamespace
-    assert BoundedRetry().get_retry_after(SimpleNamespace(headers={'Retry-After':'999999'}))==60
+    pipe = _rotation_queue(tmp_path)
+    pipe.client._pause('a.test',SimpleNamespace(status_code=429,headers={'Retry-After':'90'}))
+    calls = []
+    def download(url):
+        calls.append(url)
+        return valid_pdf(), {}
+    def no_sleep(seconds):
+        raise AssertionError('Não deve aguardar quando skip_paused está activo')
+    monkeypatch.setattr(pipe.client,'download',download)
+    monkeypatch.setattr('scraper.pipeline.time.sleep',no_sleep)
+    assert pipe.download_pending(8,batch_size=2,skip_paused=True)==4
+    assert calls == [f'https://b.test/{i}' for i in range(4)]
+    assert len(pipe.db.pending_downloads(10))==4
+    assert pipe.client.pause_remaining('https://a.test') > 0
+
+
+def test_expired_pause_returns_host_without_manual_resume(tmp_path,monkeypatch):
+    from scraper.control import Control
+    control = Control(tmp_path)
+    now = [1000]
+    monkeypatch.setattr('scraper.control.time.time',lambda:now[0])
+    control.event('a.test','RATE_LIMITED','http_429',429,delay=10,failure=True)
+    assert control.status('a.test')['remaining'] == 10
+    assert not control.expire('a.test')
+    now[0] += 11
+    assert control.expire('a.test')
+    assert control.status('a.test')['remaining'] == 0
+    assert control.status('a.test')['state'] == 'DEGRADED'
+    control.event('b.test','RATE_LIMITED','http_429',429,delay=1,hold=True,failure=True)
+    now[0] += 2
+    assert not control.expire('b.test')
+
+
+def test_download_priority_and_paused_high_priority(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    pipe = _rotation_queue(tmp_path)
+    calls = []
+    def download(url):
+        calls.append(url[8]+url[-1])
+        return valid_pdf(), {}
+    monkeypatch.setattr(pipe.client,'download',download)
+    priorities = {'a.test':9,'b.test':1}
+    assert pipe.download_pending(4,batch_size=2,priorities=priorities)==4
+    assert calls == ['b0','b1','a0','a1']
+
+    paused = _rotation_queue(tmp_path/'paused')
+    calls.clear()
+    paused.client._pause('b.test',SimpleNamespace(status_code=429,headers={'Retry-After':'90'}))
+    def download_paused(url):
+        calls.append(url[8]+url[-1])
+        return valid_pdf(), {}
+    monkeypatch.setattr(paused.client,'download',download_paused)
+    assert paused.download_pending(2,batch_size=2,skip_paused=True,priorities=priorities)==2
+    assert calls == ['a0','a1']
+
+
+def test_rotation_waits_and_retries_interrupted_item(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    from scraper.http import PortalUnavailable
+    pipe = _rotation_queue(tmp_path)
+    calls = []
+    now = [1000]
+    monkeypatch.setattr('scraper.http.time.time',lambda:now[0])
+    monkeypatch.setattr('scraper.pipeline.time.sleep',lambda seconds:now.__setitem__(0,now[0]+seconds))
+    def download(url):
+        calls.append((url[8]+url[-1],now[0]))
+        if len(calls)==2:
+            pipe.client._pause('a.test',SimpleNamespace(status_code=429,headers={'Retry-After':'90'}))
+            raise PortalUnavailable()
+        return valid_pdf(),{}
+    monkeypatch.setattr(pipe.client,'download',download)
+    assert pipe.download_pending(8,batch_size=3,wait_seconds=89)==5
+    assert calls==[(k,1000) for k in ('a0','a1','b0','b1','b2','b3')]
+    with pipe.db.connect() as db:
+        assert db.execute("SELECT batch FROM download_turns WHERE host='a.test'").fetchone()[0]==1
+    assert pipe.download_pending(8,batch_size=3,wait_seconds=90)==3
+    assert calls[6:]==[(k,1090) for k in ('a1','a2','a3')]
+    assert not pipe.db.pending_downloads(10)
+
+
+def test_refused_portal_stops_for_cycle(tmp_path,monkeypatch):
+    import requests
+    pipe = _rotation_queue(tmp_path)
+    monkeypatch.setattr(pipe.client,'can_fetch',lambda url: True)
+    calls = []
+    def get(url, **kw):
+        calls.append(url)
+        r = requests.Response()
+        r.url = url
+        r.status_code = 403 if 'a.test' in url else 200
+        r._content = b'Forbidden' if r.status_code == 403 else valid_pdf()
+        r._content_consumed = True
+        return r
+    for host in ('a','b'):
+        monkeypatch.setattr(pipe.client.session_for(f'https://{host}.test'),'get',get)
+    assert pipe.download_pending(8,batch_size=2,wait_seconds=20000)==4
+    assert len(calls)==5 and calls[0]=='https://a.test/0'
+    assert len(pipe.db.pending_downloads(10))==4
+
+
+def test_page_date_precedes_article_reference():
+    from scraper.metadata import header_metadata
+    text = '4 DE ABRIL DE 2025            431\nArtigo 4\nAos 25 de Fevereiro de 2025'
+    assert header_metadata(text)['publication_date']=='2025-04-04'
+    assert not header_metadata(text.replace('            431','')).get('publication_date')
+
+
+def test_ocr_roman_and_official_document_urls():
+    from scraper.metadata import header_metadata
+    from scraper.sources.generic import parse_page_for_pdfs
+    assert header_metadata('Ill SÉRIE — Número 51')['series']=='III'
+    assert not header_metadata('Ill SÉRIE de exemplos').get('series')
+    rows=parse_page_for_pdfs('<a href="/query/Baixar_documento.php?nome=DECRETO+46%2F2026">Decreto 46/2026</a><a href="/BR_12_II_SERIE_2026.pdf">BR</a>','https://www.ufsa.gov.mz/')
+    assert len(rows)==2 and rows[1]['series']=='II'
 
 
 @pytest.mark.parametrize('series',['I','II','III'])
@@ -470,7 +650,7 @@ def test_host_failures_pause_requests(monkeypatch):
     client=Client();calls=[]
     def fail(*args,**kwargs):
         calls.append(args[0]);raise requests.ConnectionError('offline')
-    monkeypatch.setattr(client.s,'get',fail)
+    monkeypatch.setattr(client.session_for('https://offline.test'),'get',fail)
     for _ in range(2):
         with pytest.raises(requests.ConnectionError):client.get('https://offline.test/a')
     with pytest.raises(PortalUnavailable):client.get('https://offline.test/b')
@@ -482,8 +662,9 @@ def test_json_browser_challenge_is_explicit(monkeypatch):
     import requests
     monkeypatch.setenv('RESPECT_ROBOTS','0')
     r=requests.Response();r.status_code=403;r.url='https://portal.test/pesquisa'
+    r._content_consumed=True
     r._content=b'{"acesso":"browser"}';r.headers['Content-Type']='application/json'
-    client=Client();monkeypatch.setattr(client.s,'get',lambda *a,**kw:r)
+    client=Client();monkeypatch.setattr(client.session_for(r.url),'get',lambda *a,**kw:r)
     with pytest.raises(SecurityChallenge):client.get(r.url)
 
 
@@ -659,3 +840,120 @@ def test_mef_docman_link_is_a_download_candidate():
     )
     assert len(links) == 1
     assert links[0]['pdf_url'].endswith('/2238-br-43-i-serie-2025/file')
+
+
+def test_edition_dedup_keeps_different_supplement(tmp_path):
+    db=Database(tmp_path/'test.db')
+    pipe=Pipeline(db,tmp_path)
+    sid=db.source_id('https://public.test','Official','generic')
+    header='III SERIE - Numero 51\n17 de Marco de 2026\n'
+    for i,body in enumerate(['Texto original','Texto original','Suplemento']):
+        item=dict(pdf_url=f'https://public.test/{i}',year=2026)
+        item['id']=db.upsert_publication(sid,item)
+        with fitz.open(stream=valid_pdf(header+body),filetype='pdf') as doc:
+            doc.set_metadata({'producer':str(i)})
+            pipe._store(item,doc.tobytes())
+    assert len(list((tmp_path/'raw').rglob('*.pdf')))==2
+    with db.connect() as c:
+        assert c.execute("SELECT count(*) FROM publications WHERE status='duplicate_content'").fetchone()[0]==1
+
+@pytest.mark.parametrize('failure',['pause','stop','denied','timeout'])
+def test_resume_exact_document_before_new_scan(tmp_path,monkeypatch,failure):
+    from scraper.http import PortalUnavailable, SecurityChallenge
+    from main import scan_unless_interrupted
+    from types import SimpleNamespace
+    pipe=_rotation_queue(tmp_path)
+    root='https://a.test/'
+    seen=[]
+    def download(url):
+        seen.append(url)
+        if url==root+'2':
+            if failure=='timeout':
+                from requests import Timeout
+                raise Timeout()
+            if failure=='stop':
+                raise KeyboardInterrupt()
+            if failure=='denied':
+                pipe.client.control.event('a.test','ACCESS_RESTRICTED','http_403',hold=True)
+                raise SecurityChallenge()
+            raise PortalUnavailable()
+        return valid_pdf(),{}
+    monkeypatch.setattr(pipe.client,'download',download)
+    if failure=='stop':
+        with pytest.raises(KeyboardInterrupt):
+            pipe.download_pending(source_ids=[root])
+    else:
+        assert pipe.download_pending(source_ids=[root])==2
+    resumed=Pipeline(Database(tmp_path/'queue.db'),tmp_path)
+    pending=resumed.db.interrupted(root,2025)
+    assert len(pending)==1
+    sid=resumed.db.source_id(root,'a','generic')
+    resumed.db.upsert_publication(sid,dict(pdf_url=root+'new',year=2026,series='III'))
+    monkeypatch.setattr(resumed,'scan',lambda *a:pytest.fail('repetiu a pesquisa'))
+    scan_unless_interrupted(resumed,SimpleNamespace(url=root,name='a'),None,5)
+    def success(url):
+        seen.append(url)
+        return valid_pdf(),{}
+    monkeypatch.setattr(resumed.client,'download',success)
+    if failure=='denied':
+        assert resumed.download_pending(1,source_ids=[root])==0
+        assert resumed.client.control.resume('a.test')
+    assert resumed.download_pending(1,source_ids=[root])==1
+    assert seen==[root+x for x in ('0','1','2','2')]
+    assert not resumed.db.interrupted(root,2025)
+
+
+def test_mozlex_resume_page_after_restart(tmp_path,monkeypatch):
+    from scraper.sources.mozlex import MozlexSource
+    from scraper.http import PortalUnavailable
+    from types import SimpleNamespace
+    calls=[]
+    def fetch(url):
+        calls.append(url)
+        page=int(url.split('=')[-1]) if '=' in url else 1
+        if len(calls)==2:
+            raise PortalUnavailable()
+        return SimpleNamespace(text=f'página {page} de 3 <a href="/diploma/{page}">Lei</a>')
+    def scan():
+        pipe=Pipeline(Database(tmp_path/'queue.db'),tmp_path)
+        monkeypatch.setattr(pipe.client,'get',fetch)
+        return pipe.scan(MozlexSource(pipe.client),2025,3)
+    with pytest.raises(PortalUnavailable):
+        scan()
+    assert len(Database(tmp_path/'queue.db').pending_downloads(10))==1
+    assert scan()==2
+    assert calls[1]==calls[2] and calls[2].endswith('pagina=2')
+    assert len(Database(tmp_path/'queue.db').pending_downloads(10))==3
+    assert scan()==0
+    assert calls[4]==calls[0]
+
+def test_legacy_download_cursor(tmp_path):
+    pipe=_rotation_queue(tmp_path)
+    with pipe.db.connect() as db:
+        db.execute("INSERT INTO download_turns VALUES('a.test',1,2,3)")
+        db.execute("ALTER TABLE publications DROP COLUMN interrupted")
+    restored=Database(tmp_path/'queue.db')
+    assert restored.interrupted('https://a.test/',2025)==[3]
+    assert restored.pending_downloads(1)[0]['id']==3
+    restored.mark_status(3,'download_error')
+    assert not Database(tmp_path/'queue.db').interrupted('https://a.test/',2025)
+
+def test_legacy_denied_requires_authorization(tmp_path,monkeypatch):
+    pipe=_rotation_queue(tmp_path)
+    for _ in range(3):
+        pipe.db.mark_status(3,'download_error',{'error':'403 Client Error: Forbidden'})
+    with pipe.db.connect() as db:
+        db.execute("INSERT INTO download_turns VALUES('a.test',1,2,3)")
+        db.execute("ALTER TABLE publications DROP COLUMN interrupted")
+    def restart():
+        return Pipeline(Database(tmp_path/'queue.db'),tmp_path)
+    resumed=restart()
+    root='https://a.test/'
+    assert resumed.db.interrupted(root,2025)==[3]
+    assert resumed.download_pending(1,True,[root])==0
+    assert resumed.client.control.resume('a.test')
+    resumed=restart()
+    calls=[]
+    monkeypatch.setattr(resumed.client,'download',lambda url:(calls.append(url) or valid_pdf(),{}))
+    assert resumed.download_pending(1,True,[root])==1
+    assert calls==[root+'2']

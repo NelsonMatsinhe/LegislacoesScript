@@ -5,6 +5,7 @@ from collections import deque
 from urllib.parse import urljoin, urlsplit, urldefrag, unquote, parse_qsl, urlencode, urlunsplit
 from bs4 import BeautifulSoup
 from ..utils import safe_year, norm
+from ..http import SecurityChallenge, PortalUnavailable, RobotsDenied
 
 log = logging.getLogger(__name__)
 KEYWORDS = ['lei', 'decreto', 'diploma', 'aviso', 'circular', 'resol', 'despacho',
@@ -37,7 +38,7 @@ def _guess_year(*texts):
 
 
 def _guess_series(text):
-    m = re.search(r'\b(I{1,3})[\s_-]*S[ÉE]RIE\b', text, re.I)
+    m = re.search(r'(?<![A-Z0-9])(I{1,3})[\s_-]*S[ÉE]RIE(?![A-Z0-9])', text, re.I)
     return m[1].upper() if m else None
 
 
@@ -46,6 +47,11 @@ def _is_pdf_url(url):
 
 
 def _download_url(url):
+    if urlsplit(url).path.lower().endswith('/query/baixar_documento.php') and any(
+        k == 'nome' and re.search(r'(?i)decreto|lei|diploma|resoluç|boletim', v)
+        for k, v in parse_qsl(urlsplit(url).query)
+    ):
+        return True
     if re.search(r'/publicacoes/.+/\d+[^/]*/file/?$',urlsplit(url).path):
         return True
     return bool(re.search(r'[?&](?:sdm_process_download|wpdmdl|download_id)=', url, re.I))
@@ -107,6 +113,11 @@ class GenericSource:
         queue = deque((u, 0) for u in dict.fromkeys(seeds))
         seen = set(seeds)
         items = {}
+        for doc in self.config.get('documents', []):
+            url = doc['pdf_url']
+            if not _same_domain(self.url,url) or (target and doc.get('year')!=target) or (series and doc.get('series')!=series):
+                continue
+            items[url] = dict(doc,external_id='pdf:'+url,detail_url=self.url)
         scanned = 0
         while queue and scanned < max(1, int(pages)):
             url, depth = queue.popleft()
@@ -119,6 +130,11 @@ class GenericSource:
                 for original, replacement in self.config.get('url_rewrites', {}).items():
                     html = html.replace(original, replacement)
                 for item in parse_page_for_pdfs(html, page_url, self.url, self.name):
+                    if self.config.get('legal_only'):
+                        label = norm(item['title']+' '+unquote(item['pdf_url']))
+                        if not _same_domain(self.url,item['pdf_url']) or not re.search(
+                            r'\b(?:br|decreto|lei|resolucao|despacho|diploma|boletim|regulamento|estatuto)\b',label):
+                            continue
                     # Ano desconhecido fica SEM_ANO até verificar o PDF.
                     if target and item['year'] and item['year'] != target:
                         continue
@@ -143,6 +159,10 @@ class GenericSource:
                     if link not in seen and len(seen) < 200:
                         seen.add(link)
                         queue.append((link, depth + 1))
+            except (SecurityChallenge,PortalUnavailable,RobotsDenied):
+                if not items:
+                    raise
+                break
             except Exception as exc:
                 log.warning('%s: %s: %s', self.name, url, exc)
         log.info('%s: %s candidatos, %s páginas tentadas', self.name, len(items), scanned)

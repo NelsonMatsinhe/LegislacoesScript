@@ -7,6 +7,7 @@ from bs4 import BeautifulSoup
 from .http import RobotsDenied, SecurityChallenge, PortalUnavailable
 from .sources.generic import parse_page_for_pdfs
 from .utils import atomic_write
+from .privacy import redact
 
 
 def probe_sources(sources, client, output):
@@ -47,6 +48,12 @@ def probe_sources(sources, client, output):
         except requests.exceptions.SSLError as exc:entry.update(state='tls_error',error=str(exc))
         except requests.HTTPError as exc:entry.update(state='http_error',http=exc.response.status_code,error=str(exc))
         except Exception as exc:entry.update(state='network_error',error=str(exc))
+        if 'error' in entry:
+            entry['error']=redact(entry['error'])
+        if 'final_url' in entry:
+            entry['final_url']=entry['final_url'].split('?')[0].split('#')[0]
+        if hasattr(client,'control'):
+            entry['health']=client.control.status(urlsplit(source['url']).netloc.lower())
         entry['seconds']=round(time.monotonic()-start,2)
         results.append(entry)
         print(source['id'],entry['state'],flush=True)

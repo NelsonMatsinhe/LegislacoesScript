@@ -1,6 +1,9 @@
-"""HTTP limitado por origem, com erros claros e política robots configurável."""
-import hashlib
+"""HTTP limitado por origem, com erros claros e verificação de robots.txt."""
+from collections import OrderedDict
+from .control import Control, PortalUnavailable
 import logging
+from pathlib import Path
+from email.utils import parsedate_to_datetime
 import os
 import random
 import time
@@ -9,16 +12,8 @@ import unicodedata
 from urllib.robotparser import RobotFileParser
 
 import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
 
 log = logging.getLogger(__name__)
-
-
-class BoundedRetry(Retry):
-    def get_retry_after(self, response):
-        value = super().get_retry_after(response)
-        return min(60, value) if value is not None else None
 
 
 def repaired_urls(url):
@@ -42,23 +37,37 @@ def repaired_urls(url):
             yield urlunsplit(parts._replace(path=candidate))
 
 
-class PortalUnavailable(RuntimeError):
-    """A origem falhou repetidamente; aguardar antes de novos pedidos."""
-
-
 class SecurityChallenge(requests.HTTPError):
     """Resposta HTTP 200 contém uma verificação de acesso, não documentos."""
 
 
-def challenge_response(response):
-    if 'json' in response.headers.get('Content-Type','').lower():
-        try: return response.json().get('acesso')=='browser'
-        except (ValueError,AttributeError): return False
-    if 'html' not in response.headers.get('Content-Type','').lower(): return False
-    if '/browser-check/' in response.url: return True
-    import re
-    title=re.search(r'<title[^>]*>(.*?)</title>',response.text[:16000],re.I|re.S)
-    return bool(title and any(x in title[1].lower() for x in ('just a moment','security check','access denied','captcha')))
+def challenge_state(r):
+    if r.status_code == 401:
+        return 'AUTHENTICATION_REQUIRED'
+    body = r.content[:65536].lower()
+    if body.startswith(b'%pdf-'):
+        return None
+    if any(marker in body for marker in (b'g-recaptcha', b'h-captcha', b'cf-turnstile',
+                                         b'<title>captcha', b'captcha required')):
+        return 'CAPTCHA_REQUIRED'
+    if r.status_code == 403 or '/browser-check/' in (r.url or '') or any(
+        marker in body for marker in (b'cf-chl-', b'/cdn-cgi/challenge-platform/',
+        b'<title>just a moment', b'<title>security check', b'<title>access denied',
+        b'<title>attention required', b'<title>acesso negado')):
+        return 'ACCESS_RESTRICTED'
+    if b'type="password"' in body or b"type='password'" in body:
+        return 'AUTHENTICATION_REQUIRED'
+    if 'json' in r.headers.get('Content-Type','').lower() or body.lstrip().startswith(b'{'):
+        try:
+            obj = r.json()
+            if isinstance(obj,dict):
+                if obj.get('acesso') in ('browser','limitado'):
+                    return 'ACCESS_RESTRICTED'
+                if obj.get('error') in ('session_expired','unauthorized'):
+                    return 'AUTHENTICATION_REQUIRED'
+        except ValueError:
+            pass
+    return None
 
 
 class RobotsDenied(RuntimeError):
@@ -66,174 +75,221 @@ class RobotsDenied(RuntimeError):
 
 
 class Client:
-    def __init__(self):
-        self.ua = os.getenv('USER_AGENT', 'LegMozBot/3.0')
-        self.delay = max(0, float(os.getenv('REQUEST_DELAY', '3')))
-        self.timeout = max(1, float(os.getenv('REQUEST_TIMEOUT', '30')))
-        self.max_bytes = int(os.getenv('MAX_DOWNLOAD_BYTES', str(150 * 1024 * 1024)))
-        # A política pode ser alterada explicitamente para recolha pública autorizada.
-        self.respect_robots = os.getenv('RESPECT_ROBOTS', '1').lower() not in {'0', 'false', 'no'}
-        self.verify = os.getenv('VERIFY_TLS', '1').lower() not in {'0', 'false', 'no'}
-        self.s = requests.Session()
-        self.s.headers.update({'User-Agent': self.ua, 'Accept-Language': 'pt-PT,pt;q=0.9,en;q=0.7'})
-        retry = BoundedRetry(total=int(os.getenv('HTTP_RETRIES', '2')), backoff_factor=1,
-                      status_forcelist=[429, 500, 502, 503, 504],
-                      allowed_methods=['GET', 'HEAD'], raise_on_status=False,
-                      respect_retry_after_header=True, backoff_max=30)
-        # Limita também Retry-After para não prender o processo durante horas.
-        adapter = HTTPAdapter(max_retries=retry, pool_connections=10, pool_maxsize=10)
-        self.s.mount('https://', adapter)
-        self.s.mount('http://', adapter)
-        self.robots = {}
-        self._last = {}
-        self._failures = {}
+    respect_robots = True
+    verify = True
+
+    def __init__(self, base=None, policies=None):
+        self.ua = os.getenv('USER_AGENT','LegMozBot/3.0')
+        if 'COLOQUE-O-SEU-EMAIL' in self.ua:
+            self.ua = 'LegMozBot/3.0'
+        self.delay = max(0,float(os.getenv('REQUEST_DELAY','3')))
+        self.jitter = max(0.0,min(2.0,float(os.getenv('REQUEST_JITTER','0.35'))))
+        self.timeout = max(1,float(os.getenv('REQUEST_TIMEOUT','30')))
+        self.max_bytes = int(os.getenv('MAX_DOWNLOAD_BYTES',str(150*1024*1024)))
+        self.cooldown = max(1,float(os.getenv('HOST_COOLDOWN','120')))
         self.failure_threshold = max(1,int(os.getenv('HOST_FAILURE_THRESHOLD','3')))
-        self.cooldown = max(0,float(os.getenv('HOST_COOLDOWN','120')))
+        self.max_failures = max(1,int(os.getenv('MAX_CONSECUTIVE_FAILURES','6')))
+        self.control = Control(Path(base or os.getenv('BASE_DIR','./data')))
+        self.policies = policies or {}
+        self.sessions = {}
+        self.robots = {}
+        self.pages = OrderedDict()
 
-    def _failed(self, origin):
-        count,_=self._failures.get(origin,(0,0))
-        count+=1
-        self._failures[origin]=(count,time.monotonic()+self.cooldown if count>=self.failure_threshold else 0)
+    def session_for(self, url):
+        parts = urlsplit(url)
+        key = (parts.scheme,parts.netloc.lower())
+        if key not in self.sessions:
+            s = requests.Session()
+            s.trust_env = False
+            s.headers.update({'User-Agent':self.ua,'Accept-Language':'pt-PT,pt;q=0.9'})
+            proxy = os.getenv('TRANSPORT_PROXY')
+            if proxy:
+                s.proxies.update(http=proxy,https=proxy)
+            self.sessions[key] = s
+        return self.sessions[key]
 
+    def close(self):
+        for s in self.sessions.values():
+            s.cookies.clear()
+            s.close()
+        self.sessions.clear()
+        self.pages.clear()
+        self.robots.clear()
 
-    def _rules(self, url):
-        p = urlsplit(url)
-        root = f'{p.scheme}://{p.netloc}'
-        cached = self.robots.get(root)
-        if cached and time.monotonic() - cached[0] < 3600:
-            return cached[1]
-        rp = RobotFileParser(root + '/robots.txt')
+    def pause_remaining(self, url):
+        return self.control.status(urlsplit(url).netloc.lower())['remaining']
+
+    def check_pause(self, url):
+        host = urlsplit(url).netloc.lower()
+        state = self.control.status(host)
+        if state['held']:
+            raise PortalUnavailable(f'{host} suspenso até revisão ({state["state"]})')
+        if state['remaining']:
+            raise PortalUnavailable(f'{host} em pausa por mais {int(state["remaining"])+1}s')
+
+    def _pause(self, host, response):
+        value = response.headers.get('Retry-After','').strip()
         try:
-            self._wait(url)
-            with self.s.get(rp.url, timeout=self.timeout, verify=self.verify) as r:
-                if r.status_code in (401, 403) or r.status_code >= 500 or r.status_code == 429:
-                    rp.parse(['User-agent: *', 'Disallow: /'])
-                elif r.status_code >= 400:
-                    rp.parse([])
-                elif 'text/html' in r.headers.get('Content-Type', '').lower():
-                    # Não interpretar uma página CAPTCHA/erro como regras vazias.
-                    rp.parse(['User-agent: *', 'Disallow: /'])
-                else:
-                    rp.parse(r.text.splitlines())
-        except requests.RequestException as e:
-            log.warning('robots.txt inacessível em %s: %s', root, e)
-            rp.parse(['User-agent: *', 'Disallow: /'])
-        self.robots[root] = (time.monotonic(), rp)
-        return rp
+            seconds = int(value) if value.isdecimal() else parsedate_to_datetime(value).timestamp()-time.time()
+        except (TypeError,ValueError,OverflowError,OSError):
+            seconds = 0
+        code = response.status_code
+        fails = self.control.status(host)['failures']
+        delay = max(self.delay,seconds,min(86400, (900 if code==429 else self.cooldown)*2**min(10,fails)) if seconds<=0 else 1)
+        if seconds<=0:
+            delay = self._jittered(delay)
+        self.control.event(host,'RATE_LIMITED' if code==429 else 'TEMPORARILY_UNAVAILABLE',
+                           f'http_{code}',code,delay=delay,failure=True,hold=fails+1>=self.max_failures)
 
-    def _wait(self, url):
-        p = urlsplit(url)
-        origin = f'{p.scheme}://{p.netloc}'
-        delay = self.delay
-        cached = self.robots.get(origin)
-        if self.respect_robots and cached:
-            rp = cached[1]
-            delay = max(delay, rp.crawl_delay(self.ua) or rp.crawl_delay('*') or 0)
-            rate = rp.request_rate(self.ua) or rp.request_rate('*')
+    def _failed(self, host, reason, code=None):
+        count = self.control.status(host)['failures']+1
+        stop = count>=self.failure_threshold
+        delay = min(86400,self.cooldown*2**min(10,count-self.failure_threshold)) if stop else 0
+        if delay:
+            delay = self._jittered(delay)
+        self.control.event(host,'TEMPORARILY_UNAVAILABLE' if stop else 'DEGRADED',
+                           reason,code,delay=delay,failure=True,hold=count>=self.max_failures)
+
+    def _jittered(self, seconds):
+        return seconds * (1 + random.uniform(0, self.jitter))
+
+    def _request(self, url, limit, rules=False):
+        parts = urlsplit(url)
+        host = parts.netloc.lower()
+        policy = self.policies.get(host,{})
+        self.check_pause(url)
+        interval = max(0,float(policy.get('interval',self.delay)))
+        rp = self.robots.get((parts.scheme,host))
+        if rp:
+            interval = max(interval,rp[1].crawl_delay(self.ua) or rp[1].crawl_delay('*') or 0)
+            rate = rp[1].request_rate(self.ua) or rp[1].request_rate('*')
             if rate and rate.requests:
-                delay = max(delay, rate.seconds / rate.requests)
-        pause = delay + random.uniform(0, min(0.5, delay * .1))
-        remaining = pause - (time.monotonic() - self._last.get(origin, 0))
-        if remaining > 0:
-            time.sleep(remaining)
-        self._last[origin] = time.monotonic()
+                interval = max(interval,rate.seconds/rate.requests)
+        self.control.reserve(host,interval,max(1,int(policy.get('requests',60))),
+                             max(1,int(policy.get('window',60))))
+        session = self.session_for(url)
+        try:
+            r = session.get(url,timeout=max(1,float(policy.get('timeout',self.timeout))),
+                            verify=True,allow_redirects=False,stream=True)
+            try:
+                code = r.status_code
+                if r.headers.get('cf-mitigated','').lower()=='challenge':
+                    self._restrict(host,session,r,'ACCESS_RESTRICTED')
+                if code in (429,503):
+                    # Verificar uma amostra limitada antes de permitir uma retoma automática.
+                    sample = next(r.iter_content(65536),b'')
+                    r._content = sample
+                    state = challenge_state(r)
+                    if state:
+                        self._restrict(host,session,r,state)
+                    self._pause(host,r)
+                    raise PortalUnavailable(f'HTTP {code} em {host}')
+                if code in (401,403):
+                    state = 'AUTHENTICATION_REQUIRED' if code==401 else 'ACCESS_RESTRICTED'
+                    self._restrict(host,session,r,state)
+                if code in (408,500,502,504):
+                    if 'Retry-After' in r.headers:
+                        self._pause(host,r)
+                    else:
+                        self._failed(host,f'http_{code}',code)
+                    raise PortalUnavailable(f'HTTP {code} em {host}')
+                if code>=400 and not (rules and code in (404,410)):
+                    self.control.event(host,'DEGRADED',f'http_{code}',code)
+                    r.raise_for_status()
+                if int(r.headers.get('Content-Length') or 0)>limit:
+                    raise ValueError('Conteúdo excede limite')
+                buf = bytearray()
+                for chunk in r.iter_content(128*1024):
+                    if len(buf)+len(chunk)>limit:
+                        raise ValueError('Conteúdo excede limite')
+                    buf.extend(chunk)
+                r._content = bytes(buf)
+                r._content_consumed = True
+                state = challenge_state(r)
+                if state:
+                    self._restrict(host,session,r,state)
+                if not rules:
+                    self.control.event(host,'HEALTHY' if code==200 else 'DEGRADED',f'http_{code}',code)
+                return r
+            finally:
+                r.close()
+        except requests.exceptions.SSLError:
+            session.cookies.clear()
+            self.control.event(host,'ACCESS_RESTRICTED','tls_error',hold=True)
+            raise
+        except requests.Timeout:
+            self._failed(host,'timeout')
+            raise
+        except requests.ConnectionError:
+            self._failed(host,'connection_error')
+            raise
+
+    def _restrict(self,host,session,response,state):
+        self.control.event(host,state,'security_check',response.status_code,hold=True)
+        session.cookies.clear()
+        self.pages.clear()
+        raise SecurityChallenge(f'{state} em {host}',response=response)
 
     def can_fetch(self, url):
-        return not self.respect_robots or self._rules(url).can_fetch(self.ua, url)
-
-    def _mozlex_pow(self, base='https://mozlex.ts.gov.mz'):
-        """Prova de trabalho de /acesso do mozlex; define o cookie mozlex_acesso."""
-        try:
-            r = self.s.get(base + '/acesso', timeout=self.timeout)
-            r.raise_for_status()
-            d = r.json()
-            desafio, bits = d['desafio'], int(d['bits'])
-            for nonce in range(20_000_000):
-                digest = hashlib.sha256((desafio + str(nonce)).encode()).digest()
-                zeros = 0
-                for byte in digest:
-                    if byte == 0:
-                        zeros += 8
-                        continue
-                    zeros += 8 - byte.bit_length()
-                    break
-                if zeros >= bits:
-                    break
+        parts = urlsplit(url)
+        host = parts.netloc.lower()
+        key = (parts.scheme,host)
+        self.check_pause(url)
+        cached = self.robots.get(key)
+        if not cached or time.monotonic()-cached[0]>=3600:
+            rp = RobotFileParser(f'{parts.scheme}://{host}/robots.txt')
+            r = self._request(rp.url, 1024*1024, rules=True)
+            if r.status_code in (404,410):
+                rp.parse([])
+            elif not r.content.strip() and r.status_code==200:
+                rp.parse([])
+            elif r.status_code!=200 or 'html' in r.headers.get('Content-Type','').lower() or r.content.lstrip().startswith(b'<'):
+                self.control.event(host,'DEGRADED','robots_unavailable',r.status_code,delay=self.cooldown)
+                raise RobotsDenied(f'Regras indisponíveis em {host}')
             else:
-                return False
-            resp = self.s.post(base + '/acesso', json={'desafio': desafio, 'nonce': str(nonce)}, timeout=self.timeout)
-            return resp.status_code in (200, 201, 204)
-        except Exception:
-            log.warning('mozlex /acesso falhou', exc_info=True)
-            return False
+                rp.parse(r.text.splitlines())
+            self.robots[key] = (time.monotonic(),rp)
+        return self.robots[key][1].can_fetch(self.ua,url)
 
-    def ensure_browser_access(self, url):
-        """Resolve desafios de acesso conhecidos (mozlex) antes de pedir conteúdo."""
-        host = urlsplit(url).netloc.lower()
-        if host.endswith('mozlex.ts.gov.mz'):
-            return self._mozlex_pow()
-        return False
-
-    def _access_challenge(self, response, url):
-        if response.status_code not in (401, 403):
-            return False
-        try:
-            if response.json().get('acesso') != 'browser':
-                return False
-        except Exception:
-            return False
-        return self.ensure_browser_access(url)
-
-    def get(self, url, **kw):
-        params = kw.pop('params', None)
+    def get(self,url,*,params=None,stream=False,allow_redirects=True,max_bytes=None):
         if params:
-            url = requests.Request('GET', url, params=params).prepare().url
-        kw.setdefault('timeout', self.timeout)
-        kw.setdefault('verify', self.verify)
-        follow = kw.pop('allow_redirects', True)
-        retried_auth = set()
+            url = requests.Request('GET',url,params=params).prepare().url
         for _ in range(11):
-            if urlsplit(url).scheme not in {'http', 'https'}:
-                raise ValueError(f'Protocolo não permitido: {url}')
-            if not self.can_fetch(url):
-                raise RobotsDenied(f'Bloqueado por robots.txt (ou regras inacessíveis): {url}')
-            origin=urlsplit(url).netloc.lower()
-            count,until=self._failures.get(origin,(0,0))
-            if until>time.monotonic():
-                raise PortalUnavailable(f'Origem temporariamente indisponível: {origin}; tentar após {int(until-time.monotonic())+1}s')
-            self._wait(url)
-            try:
-                r = self.s.get(url, allow_redirects=False, **kw)
-            except requests.RequestException:
-                self._failed(origin)
-                raise
-            if r.status_code in (429,500,502,503,504): self._failed(origin)
-            elif r.status_code<400: self._failures.pop(origin,None)
-
-            if r.status_code in (401, 403) and origin not in retried_auth and self._access_challenge(r, url):
-                retried_auth.add(origin)
-                r.close()
-                continue
-
-            if follow and r.status_code in (301, 302, 303, 307, 308) and r.headers.get('Location'):
-                url = urljoin(r.url, r.headers['Location'])
-                r.close()
-                continue
-            if not kw.get('stream') and challenge_response(r):
-                r.close()
-                raise SecurityChallenge(f'Verificação de acesso no portal: {url}',response=r)
-            try:
-                r.raise_for_status()
-            except Exception:
-                r.close()
-                raise
-            return r
-        raise requests.TooManyRedirects(f'Demasiados redireccionamentos: {url}')
+            parts = urlsplit(url)
+            if parts.scheme not in ('https','http') or not parts.hostname or parts.username is not None:
+                raise ValueError('URL inválido ou com credenciais')
+            host = parts.netloc.lower()
+            if parts.scheme=='http' and parts.hostname not in ('127.0.0.1','localhost','::1'):
+                raise RobotsDenied('É necessário HTTPS')
+            with self.control.lock(host):
+                self.check_pause(url)
+                if not self.can_fetch(url):
+                    self.control.event(host,'ACCESS_RESTRICTED','robots_denied')
+                    raise RobotsDenied(f'robots.txt não permite este caminho em {host}')
+                session = self.session_for(url)
+                ttl = self.policies.get(host,{}).get('cache_seconds',120)
+                cached = self.pages.get(url)
+                if not stream and not session.cookies and cached and cached[0]>time.monotonic():
+                    return cached[1]
+                limit = self.max_bytes if stream else 8*1024*1024
+                r = self._request(url,min(max_bytes or limit,limit))
+                if allow_redirects and r.is_redirect:
+                    url = urljoin(r.url,r.headers['Location'])
+                    continue
+                directives = r.headers.get('Cache-Control','').lower()
+                if (not stream and ttl>0 and r.status_code==200 and not session.cookies
+                        and 'Set-Cookie' not in r.headers and len(r.content)<=1024*1024
+                        and not any(x in directives for x in ('private','no-store','no-cache','max-age'))):
+                    self.pages[url] = (time.monotonic()+ttl,r)
+                    if len(self.pages)>32:
+                        self.pages.popitem(last=False)
+                return r
+        raise requests.TooManyRedirects('Demasiados redireccionamentos')
 
     def download(self, url, max_bytes=None):
         limit = self.max_bytes if max_bytes is None else max_bytes
         try:
-            response = self.get(url, stream=True)
+            response = self.get(url, stream=True, max_bytes=limit)
         except requests.HTTPError as exc:
             if exc.response.status_code != 404:
                 raise
@@ -241,20 +297,11 @@ class Client:
             for alternative in repaired_urls(exc.response.url):
                 log.info('Tentar corrigir codificação do URL: %s', alternative)
                 try:
-                    response = self.get(alternative, stream=True)
+                    response = self.get(alternative, stream=True, max_bytes=limit)
                     break
                 except requests.HTTPError as retry_exc:
                     if retry_exc.response.status_code != 404:
                         raise
             if response is None:
                 raise exc
-        with response as r:
-            if int(r.headers.get('Content-Length') or 0) > limit:
-                raise ValueError(f'Conteúdo excede limite de {limit} bytes: {url}')
-            chunks, total = [], 0
-            for chunk in r.iter_content(128 * 1024):
-                total += len(chunk)
-                if total > limit:
-                    raise ValueError(f'Conteúdo excede limite de {limit} bytes: {url}')
-                chunks.append(chunk)
-            return b''.join(chunks), r.headers
+        return response.content, response.headers

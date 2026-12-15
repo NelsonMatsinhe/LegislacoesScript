@@ -1,4 +1,4 @@
-"""mozlex.ts.gov.mz — espelho público do Boletim da República (API com prova de trabalho)."""
+"""mozlex.ts.gov.mz — espelho público do Boletim da República."""
 import logging
 import re
 from datetime import date
@@ -11,7 +11,7 @@ BASE = 'https://mozlex.ts.gov.mz'
 FIRST_YEAR = 2025
 
 
-def parse_index(html, year):
+def parse_index(html, year, base=BASE):
     soup = BeautifulSoup(html, 'html.parser')
     items = []
     for a in soup.select('a[href^="/diploma/"]'):
@@ -29,8 +29,8 @@ def parse_index(html, year):
             'bulletin_number': None,
             'publication_date': None,
             'year': year,
-            'detail_url': f'{BASE}/diploma/{did}',
-            'pdf_url': f'{BASE}/diplomas/{did}/pdf',
+            'detail_url': f'{base}/diploma/{did}',
+            'pdf_url': f'{base}/diplomas/{did}/pdf',
             'description': ementa,
         })
     return items
@@ -43,43 +43,36 @@ class MozlexSource:
 
     def __init__(self, client):
         self.client = client
-        self._accessed = False
 
-    def _ensure_access(self):
-        if not self._accessed:
-            self.client.ensure_browser_access(f'{self.url}/legislacao')
-            self._accessed = True
+    @property
+    def base(self):
+        return (self.url or BASE).rstrip('/')
 
     def discover(self, year=None, pages=30, series=None, known=frozenset()):
-        self._ensure_access()
-        years = [int(year)] if year else list(range(FIRST_YEAR, date.today().year + 1))
-        items = {}
-        max_pages = max(1, int(pages))
+        return list(self.discover_resumable(year,pages,series,known,None,lambda *args: None))
+
+    def discover_resumable(self,year,pages,series,known,position,save):
+        years = [int(year)] if year else list(range(FIRST_YEAR,date.today().year+1))
+        seen = set(known)
         for y in years:
-            total_pages = None
-            for page in range(1, max_pages + 1):
-                url = f'{self.url}/legislacao/{y}' + ('' if page == 1 else f'?pagina={page}')
-                try:
-                    resp = self.client.get(url)
-                except Exception as exc:
-                    log.error('mozlex %s pagina %s: %s', y, page, exc)
-                    if page == 1:
-                        raise
-                    break
-                if total_pages is None:
-                    m = re.search(r'página\s+\d+\s+de\s+(\d+)', resp.text)
-                    if m:
-                        total_pages = int(m.group(1))
-                found = parse_index(resp.text, y)
+            if position and y < position[0]:
+                continue
+            first = position[1] if position and y==position[0] else 1
+            for page in range(first,first+max(1,int(pages))):
+                # Só avançar depois de o consumidor ter persistido a página anterior.
+                save(y,page)
+                url = f'{self.base}/legislacao/{y}' + ('' if page==1 else f'?pagina={page}')
+                resp = self.client.get(url)
+                match = re.search(r'página\s+\d+\s+de\s+(\d+)',resp.text,re.I)
+                found = parse_index(resp.text,y,self.base)
                 fresh = 0
-                for it in found:
-                    if it['external_id'] in known or it['external_id'] in items:
+                for item in found:
+                    if item['external_id'] in seen:
                         continue
-                    items[it['external_id']] = it
+                    yield item
+                    seen.add(item['external_id'])
                     fresh += 1
-                log.info('mozlex %s pagina %s: %s diplomas, %s novos', y, page, len(found), fresh)
-                if total_pages and page >= total_pages:
+                log.info('mozlex %s página %s: %s novos',y,page,fresh)
+                if not found or (match and page>=int(match[1])):
                     break
-                if not found:
-                    break
-        return list(items.values())
+        save()

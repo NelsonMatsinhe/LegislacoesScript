@@ -1,5 +1,6 @@
 import argparse, time, logging, os, json
-from datetime import date
+from urllib.parse import urlsplit
+from scraper.privacy import configure_logs
 from pathlib import Path
 from dotenv import load_dotenv
 from scraper.db import Database
@@ -12,11 +13,11 @@ from scraper.sources.wordpress import WordPressSource
 from scraper.sources.mozlex import MozlexSource
 from scraper.http import Client
 from scraper.report import build_report
-from scraper.utils import ensure_dirs, safe_year
+from scraper.utils import ensure_dirs
 
 load_dotenv()
 BASE = Path(os.getenv("BASE_DIR", "./data")).resolve()
-YEAR = safe_year(os.getenv("APP_YEAR"), date.today().year)
+YEAR = None
 ADAPTERS = {"inm": INMSource, "bancomoc": BMSource, "at": ATSource, "mozlex": MozlexSource}
 
 def load_config():
@@ -30,7 +31,7 @@ def active_sources(client=None, only=None, include_manual=False):
     for x in cfg.get("sources", []):
         if only and x.get('id') not in only:
             continue
-        if not x.get("enabled") and not (only and x.get('id') in only):
+        if not x.get('enabled'):
             continue
         kind=x.get("kind")
         if kind in ADAPTERS:
@@ -46,22 +47,30 @@ def active_sources(client=None, only=None, include_manual=False):
             pass
     return out
 
-ensure_dirs(BASE)
-logging.basicConfig(level=os.getenv('LOG_LEVEL','INFO').upper(), format="%(asctime)s %(levelname)s %(message)s", handlers=[logging.FileHandler(BASE/"logs"/"app.log", encoding="utf-8"), logging.StreamHandler()])
 log=logging.getLogger("legislacao")
 
 def make_pipeline():
     db=Database(BASE/"database"/"legislacao.sqlite3")
-    return Pipeline(db, BASE)
+    pipe=Pipeline(db, BASE)
+    for x in load_config()['sources']:
+        host=urlsplit(x['url']).netloc.lower()
+        if x.get('policy'):
+            pipe.client.policies[host]=x['policy']
+    return pipe
 
 def years_for_scan(args_year):
-    now=date.today()
-    y=safe_year(args_year, now.year)
-    # For current-year monitoring around the turn of year, include previous year briefly.
-    if y < 2025: raise ValueError("A recolha começa em 2025")
-    if y == now.year and now.month <= 1:
-        return [y for y in [now.year-1,now.year] if y>=2025]
-    return [y]
+    if args_year is None:
+        return [None]
+    if args_year < 2025:
+        raise ValueError("A recolha começa em 2025")
+    return [args_year]
+
+def scan_unless_interrupted(pipe,src,year,pages):
+    pending=pipe.db.interrupted(src.url,pipe.min_year)
+    if pending:
+        log.info('Pesquisa de %s adiada para retomar o documento %s',src.name,pending[0])
+        return
+    pipe.scan(src,year,pages)
 
 def main():
     p=argparse.ArgumentParser(description="Recolha e monitoria de legislacao mocambicana")
@@ -69,6 +78,7 @@ def main():
     s=sub.add_parser("scan"); s.add_argument("--all-years",action="store_true"); s.add_argument("--year",type=int,default=YEAR); s.add_argument("--years",help="Lista separada por virgulas, ex: 2025,2026"); s.add_argument("--pages",type=int,default=30); s.add_argument("--series",choices=["I","II","III"]); s.add_argument("--source",help="ID(s) de fonte separados por virgula (de config/sources.json)")
     d=sub.add_parser("download"); d.add_argument("--limit",type=int,default=500); d.add_argument("--retry-errors",action="store_true"); d.add_argument("--source")
     e=sub.add_parser("extract"); e.add_argument("--limit",type=int,default=500)
+    e.add_argument('--retry-ocr',action='store_true',help='Rever também os documentos sem texto legível')
     sub.add_parser("report"); sub.add_parser("sources")
     o=sub.add_parser("organize"); o.add_argument("--apply", action="store_true", help="Mover ficheiros para pastas da serie detectada")
     pr=sub.add_parser("probe"); pr.add_argument("--output",default="portais.json"); pr.add_argument("--source", help="ID(s) de fonte separados por virgula")
@@ -86,7 +96,25 @@ def main():
     run.add_argument("--defer-ocr",action="store_true")
     o.add_argument("--incomplete-only",action="store_true",help="Rever somente PDFs sem mês ou série")
     o.add_argument("--ocr-workers",type=int,default=1,choices=range(1,5),help="Processos de leitura de cabeçalhos (1 a 4)")
-    args=p.parse_args(); pipe=make_pipeline()
+    for command in (d, run, m):
+        command.add_argument('--batch-size', type=int, default=5, help='Máximo de documentos por turno de cada portal')
+        command.add_argument('--wait-seconds', type=int, default=0, help='Espera total por ciclo quando todas as origens estão em pausa')
+        command.add_argument('--skip-paused', action='store_true', help='Ignorar origens em pausa neste ciclo, sem as reactivar')
+        command.add_argument('--exclude-source', help='ID(s) de fonte a ignorar neste ciclo, separados por vírgula')
+    m.add_argument('--limit',type=int,default=100)
+    m.add_argument('--retry-errors',action='store_true')
+    sub.add_parser('health',help='Consultar estado local sem pedidos de rede')
+    resume=sub.add_parser('resume',help='Reactivar uma origem após autorização')
+    resume.add_argument('--source',required=True)
+    resume.add_argument('--authorized',action='store_true',required=True)
+    args=p.parse_args()
+    if 'TESSDATA_PREFIX' not in os.environ and (BASE/'models/tessdata/por.traineddata').is_file():
+        os.environ['TESSDATA_PREFIX']=str(BASE/'models/tessdata')
+    configure_logs(BASE)
+    ensure_dirs(BASE)
+    pipe=make_pipeline()
+    if getattr(args,'batch_size',1)<1 or getattr(args,'wait_seconds',0)<0:
+        p.error('--batch-size deve ser positivo e --wait-seconds não pode ser negativo')
     if hasattr(args,'pages') and args.pages < 1: p.error('--pages deve ser positivo')
     if hasattr(args,'limit') and args.limit < 1: p.error('--limit deve ser positivo')
     if getattr(args,'source',None):
@@ -94,8 +122,42 @@ def main():
         configured={x['id'] for x in load_config()['sources']}
         unknown=set(args.source.split(','))-configured
         if unknown: p.error('Fontes desconhecidas: '+','.join(sorted(unknown)))
+    excluded=set()
+    if getattr(args,'exclude_source',None):
+        args.exclude_source=','.join(x.strip() for x in args.exclude_source.split(',') if x.strip())
+        configured={x['id'] for x in load_config()['sources']}
+        unknown=set(args.exclude_source.split(','))-configured
+        if unknown: p.error('Fontes excluídas desconhecidas: '+','.join(sorted(unknown)))
+        excluded=set(args.exclude_source.split(','))
 
-    if getattr(args,"year",None) and args.year < pipe.min_year: p.error(f"O ano mínimo é {pipe.min_year}")
+    if getattr(args,"year",None) is not None and args.year < pipe.min_year: p.error(f"O ano mínimo é {pipe.min_year}")
+
+    if args.cmd in ('run','monitor','scan','download','probe'):
+        only=[x.strip() for x in (args.source or '').split(',') if x.strip() and x.strip() not in excluded]
+        enabled=[x for x in load_config()['sources'] if x.get('enabled') and x['kind']!='manual'
+                 and (not only or x['id'] in only) and x['id'] not in excluded]
+        if args.source and not only: p.error('Todas as fontes seleccionadas foram excluídas')
+        only=[x['id'] for x in enabled]
+        if not enabled: p.error('Nenhuma fonte automática activa seleccionada')
+        urls=[x['url'] for x in enabled]
+        priorities={}
+        for x in enabled:
+            try: priority=int(x.get('priority',100))
+            except (TypeError,ValueError): priority=100
+            priorities[urlsplit(x['url']).netloc.lower()]=priority
+    if args.cmd in ('health','resume'):
+        selected=[x for x in load_config()['sources'] if args.cmd=='health' or x['id']==args.source]
+        if not selected: p.error('Indique uma única fonte')
+        for x in selected:
+            host=urlsplit(x['url']).netloc.lower()
+            if args.cmd=='resume':
+                print(host, 'reactivado' if pipe.client.control.resume(host) else 'sem suspensão manual')
+            else:
+                state=pipe.client.control.status(host)
+                state['retomar_ids']=pipe.db.interrupted(x['url'],pipe.min_year)
+                if not x.get('enabled'): state['state']='DISABLED'
+                print(json.dumps(dict(id=x['id'],**state),ensure_ascii=False))
+        return
 
     if args.cmd=="scan":
         if args.all_years:
@@ -106,57 +168,48 @@ def main():
             if any(y<pipe.min_year for y in years): p.error(f'O ano mínimo é {pipe.min_year}')
         else:
             years=years_for_scan(args.year)
-        only=[x.strip() for x in (args.source or '').split(',') if x.strip()]
         for src in active_sources(pipe.client, only=only):
             total=0
+            completed=False
             for y in years:
                 try:
                     total += pipe.scan(src,y,args.pages,args.series)
+                    completed=True
                 except Exception:
                     log.exception("Falha em %s ano=%s",src.name,y)
+            if not completed: continue
             log.info("%s: %s registos (%s)",src.name,total,",".join(map(str,years)))
     elif args.cmd=="import-pdf":
         log.info("Importados: %s",pipe.import_pdfs(args.folder,args.year))
     elif args.cmd=="diagnose":
-        c=Client()
-        if not c.can_fetch(args.url):
-            print("ROBOTS: bloqueado para este User-Agent:", args.url)
-            print("Dica: verifique robots.txt e termos do site; ajuste REQUEST_DELAY/USER_AGENT no .env se tiver permissão.")
-            raise SystemExit(2)
-        r=c.get(args.url); out=BASE/"debug"/"pagina.html"; out.write_bytes(r.content)
-        print("HTTP",r.status_code,r.headers.get("Content-Type"),len(r.content),"bytes ->",out)
-        for line in r.text.splitlines():
-            ll=line.strip()
-            if not ll: continue
-            low=ll.lower()
-            if "baixar" in low or ".pdf" in low or "boletim" in low or "legisla" in low:
-                print(ll[:300])
+        c=pipe.client
+        r=c.get(args.url)
+        print("HTTP",r.status_code,r.headers.get("Content-Type"),len(r.content),"bytes")
     elif args.cmd=="probe":
         from scraper.diagnostics import probe_sources
-        only=[x.strip() for x in (args.source or '').split(',') if x.strip()]
-        sources=[x for x in load_config()['sources'] if not only or x['id'] in only]
+        sources=enabled
         path=BASE/'reports'/Path(args.output).name
         results=probe_sources(sources, pipe.client, path)
         for result in results:
             print(json.dumps(result,ensure_ascii=False))
         print('Diagnóstico:',path)
     elif args.cmd=="download":
-        only=[x.strip() for x in (args.source or '').split(',') if x.strip()]
-        urls=[x['url'] for x in load_config()['sources'] if x['id'] in only] if only else None
-        log.info("Downloads: %s",pipe.download_pending(args.limit,args.retry_errors,urls,args.defer_ocr))
+        log.info("Downloads: %s",pipe.download_pending(args.limit,args.retry_errors,urls,args.defer_ocr,
+                                                       args.batch_size,args.wait_seconds,args.skip_paused,
+                                                       priorities=priorities))
     elif args.cmd=="run":
-        only=[x.strip() for x in (args.source or '').split(',') if x.strip()]
         for src in active_sources(pipe.client,only):
             try:
-                pipe.scan(src,None if args.all_years else args.year,args.pages)
+                scan_unless_interrupted(pipe,src,None if args.all_years else args.year,args.pages)
             except Exception:
                 log.exception('Falha na fonte %s',src.name)
-        urls=[x['url'] for x in load_config()['sources'] if x['id'] in only] if only else None
-        log.info('Downloads: %s',pipe.download_pending(args.limit,args.retry_errors,urls,args.defer_ocr))
+        log.info('Downloads: %s',pipe.download_pending(args.limit,args.retry_errors,urls,args.defer_ocr,
+                                                       args.batch_size,args.wait_seconds,args.skip_paused,
+                                                       priorities=priorities))
         log.info('Extraídos: %s',pipe.extract_pending(args.limit))
         build_report(pipe.db,BASE)
     elif args.cmd=="extract":
-        log.info("PDFs processados: %s",pipe.extract_pending(args.limit))
+        log.info("PDFs processados: %s",pipe.extract_pending(args.limit,args.retry_ocr))
     elif args.cmd=="report":
         print(build_report(pipe.db,BASE))
     elif args.cmd=="sources":
@@ -187,21 +240,23 @@ def main():
         pipe.db.add_source(args.name,args.url,args.kind); print("Fonte registada. Configure um adaptador antes de activar a recolha.")
     elif args.cmd=="monitor":
         log.info("Monitor activo; intervalo=%ss once=%s",args.interval, bool(args.once))
-        only=[x.strip() for x in (args.source or '').split(',') if x.strip()]
         while True:
-            now=date.today()
-            years=[now.year]
-            if now.month<=1: years=[y for y in [now.year-1,now.year] if y>=pipe.min_year]
+            years=[None]
             for src in active_sources(pipe.client, only=only):
                 for y in years:
                     try:
-                        pipe.scan(src,y,args.pages)
+                        scan_unless_interrupted(pipe,src,y,args.pages)
                     except Exception:
                         log.exception("Falha em %s ano=%s",src.name,y)
             try:
-                pipe.download_pending(100); pipe.extract_pending(100); build_report(pipe.db,BASE)
+                pipe.download_pending(args.limit,args.retry_errors,urls,
+                                      batch_size=args.batch_size,wait_seconds=args.wait_seconds,
+                                      skip_paused=args.skip_paused,priorities=priorities)
+                pipe.extract_pending(args.limit)
+                build_report(pipe.db,BASE)
             except Exception:
                 log.exception("Falha no ciclo de monitoria")
+            pipe.client.close()
             if args.once: break
             time.sleep(max(60,args.interval))
 if __name__=="__main__":

@@ -3,7 +3,8 @@ from pathlib import Path
 
 def build_report(db,base):
  import csv,os
- min_year=int(os.getenv("MIN_YEAR","2025"))
+ from .utils import safe_year
+ min_year=max(2025,safe_year(os.getenv("MIN_YEAR"),2025))
  out=Path(base)/'reports'; out.mkdir(parents=True,exist_ok=True)
  with db.connect() as c:
   rows=c.execute('SELECT p.*,s.name AS source,s.url AS source_url FROM publications p JOIN sources s ON s.id=p.source_id ORDER BY p.year,p.series,p.title').fetchall()
@@ -19,6 +20,7 @@ def build_report(db,base):
   representative['source']='; '.join(sorted({r['source'] for r in group}))
   representative['source_url']='; '.join(sorted({r['source_url'] for r in group}))
   verified.append(representative)
+ write_gaps(verified,out,min_year)
  with (out/f'catalogo_{min_year}_em_diante.csv').open('w',encoding='utf-8-sig',newline='') as f:
   if rows:
    writer=csv.DictWriter(f,fieldnames=rows[0].keys()); writer.writeheader();writer.writerows(verified)
@@ -40,4 +42,20 @@ def build_report(db,base):
  lines += ["","> A classificacao e automatica e carece de validacao editorial/juridica. Possiveis duplicados nunca sao eliminados automaticamente."]
  out=Path(base)/'reports'; out.mkdir(parents=True,exist_ok=True); path=out/f"relatorio_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md"; path.write_text('\n'.join(lines),encoding='utf-8')
  latest=out/'latest.md'; latest.write_text('\n'.join(lines),encoding='utf-8')
- print('\n'.join(lines)); return path
+ return path
+
+def write_gaps(rows,out,min_year):
+    import json
+    from .utils import atomic_write
+    summary=[]
+    for year in range(min_year,datetime.now().year+1):
+        for series in ('II','III','I'):
+            group=[r for r in rows if r['year']==year and r['series']==series]
+            numbers={int(r['bulletin_number']) for r in group
+                     if str(r['bulletin_number']).isascii() and str(r['bulletin_number']).isdigit()
+                     and len(str(r['bulletin_number']))<=3 and 1<=int(r['bulletin_number'])<=366}
+            top=max(numbers,default=0)
+            summary.append(dict(ano=year,serie=series,pdfs=len(group),numeros_distintos=len(numbers),
+                                maior_numero_local=top,nao_localizados_ate_ao_maior_numero=sorted(set(range(1,top+1))-numbers)))
+    payload=dict(nota='Lacunas indicativas até ao maior número local. Suplementos e excertos não comprovam uma edição completa.',series=summary)
+    atomic_write(out/'lacunas-series.json',json.dumps(payload,ensure_ascii=False,indent=2).encode())

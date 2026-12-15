@@ -7,6 +7,7 @@
       "kind": "inm",
       "enabled": true,
       "authority": "primaria",
+      "priority": 1,
       "notes": "Boletim da Republica, series I-III"
     },
     {
@@ -16,6 +17,7 @@
       "kind": "bancomoc",
       "enabled": true,
       "authority": "oficial",
+      "priority": 3,
       "notes": "Leis, decretos, avisos, circulares"
     },
     {
@@ -55,6 +57,7 @@
       "kind": "at",
       "enabled": true,
       "authority": "oficial",
+      "priority": 3,
       "notes": "API pública /api/documents?root=LEGISLAÇÃO"
     },
     {
@@ -122,6 +125,7 @@
       "kind": "wordpress",
       "enabled": true,
       "authority": "oficial",
+      "priority": 2,
       "notes": "API REST pública para páginas e anexos PDF; confirma ano no cabeçalho"
     },
     {
@@ -236,6 +240,7 @@
       "kind": "mozlex",
       "enabled": true,
       "authority": "oficial",
+      "priority": 2,
       "max_depth": 2,
       "notes": "Espelho do Boletim da República; API com prova de trabalho; PDFs por diploma"
     },
@@ -246,6 +251,7 @@
       "kind": "generic",
       "enabled": true,
       "authority": "primaria",
+      "priority": 1,
       "max_depth": 2
     },
     {
@@ -387,6 +393,37 @@
       "enabled": true,
       "authority": "oficial",
       "max_depth": 2
+    },
+    {
+      "id": "icm",
+      "name": "Instituto de Cereais de Moçambique",
+      "url": "https://icm.gov.mz/legislacao/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "max_depth": 2,
+      "legal_only": true,
+      "url_rewrites": {
+        "http://localhost:81/icm/": "https://icm.gov.mz/"
+      }
+    },
+    {
+      "id": "ufsa",
+      "name": "Unidade Funcional de Supervisão das Aquisições",
+      "url": "https://www.ufsa.gov.mz/",
+      "kind": "generic",
+      "enabled": true,
+      "authority": "oficial",
+      "max_depth": 2,
+      "legal_only": true,
+      "documents": [
+        {
+          "pdf_url": "https://www.ufsa.gov.mz/query/Baixar_documento.php?nome=DECRETO+46%2F2026%2C+DE+05+DE+AGOSTO",
+          "title": "Decreto n.º 46/2026, de 5 de Agosto",
+          "year": 2026,
+          "series": "I"
+        }
+      ]
     }
   ]
 }

@@ -19,6 +19,9 @@ def header_metadata(text, *, bulletin=False):
     cleaned = norm(text)
     upper = text.upper().replace('É', 'E')
     upper = re.sub(r'[_­—–-]+', ' ', upper)
+    # O OCR confunde os algarismos romanos com 'l' na linha do boletim.
+    upper = re.sub(r'\b[IL1|]{1,3}(?=\s+SERIE\s+N[UÚ]MERO\s+\d+\b)',
+                   lambda m: 'I' * len(m[0]), upper)
     series = SERIES.search(upper)
     number = re.search(r'\b(?:N[UÚ]MERO|N[.º°O\s]+)\s*[:.]?\s*(\d+)', upper)
     is_br = bulletin or bool(re.search(r'BOLETIM\s+DA\s+REPUBLICA', cleaned, re.I)) or bool(series and number)
@@ -29,6 +32,12 @@ def header_metadata(text, *, bulletin=False):
         result['bulletin_number'] = number[1]
     # Excluir referências: só aceitar linhas que representam uma data de emissão.
     lines=[]
+    # Em excertos, a primeira linha pode conter apenas a data e a página.
+    # As referências dentro do artigo seguinte não são datas da edição.
+    first = text.strip().splitlines()[0] if text.strip() else ''
+    stamp = re.fullmatch(r'(.+?)\s{2,}(\d{1,6})', first.strip())
+    if stamp and DATE.fullmatch(norm(stamp[1])) and re.search(r'(?im)^\s*artigo\s+\d+', text):
+        text = stamp[1]
     for line in text.splitlines():
         plain=norm(line)
         if re.search(r'\b(?:revoga|aprovad[oa]|alterad[oa]|artigo|lei|decreto|diploma|aviso|resolucao)\b',plain):
@@ -171,6 +180,14 @@ def classification_metadata(source, ocr=True, previous=None):
                     result['classification_warning'] = str(exc)[:300]
                 if complete():
                     break
+            if result.get('publication_date') and not complete():
+                try:
+                    line = _ocr_header(doc[0], tessdata, fraction=.11, dpi=300)
+                    candidate = header_metadata(line)
+                    if candidate.get('publication_date') == result['publication_date'] and candidate.get('bulletin_number'):
+                        collect(line, 0, 'ocr_header')
+                except Exception as exc:
+                    result['classification_warning'] = str(exc)[:300]
     result.setdefault('series', 'SEM_SERIE')
     return result
 
