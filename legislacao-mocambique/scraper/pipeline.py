@@ -35,11 +35,9 @@ class Pipeline:
 
         if cache.exists():
             stored=json.loads(cache.read_text())
-            if stored.get('parser')==6: return stored['metadata']
-            previous=stored.get('metadata',stored)
-            if previous.get('year'): return previous
+            if stored.get('parser')==7: return stored['metadata']
         result = pdf_metadata(source,ocr=ocr)
-        atomic_write(cache,json.dumps({'parser':6,'metadata':result},ensure_ascii=False).encode())
+        atomic_write(cache,json.dumps({'parser':7,'metadata':result},ensure_ascii=False).encode())
         return result
 
     def _organization_metadata(self,source,item):
@@ -48,11 +46,12 @@ class Pipeline:
         model=Path(os.getenv('TESSDATA_PREFIX',str(Path(__file__).resolve().parent.parent/'data/models/tessdata')))/'por.traineddata'
         mode=os.getenv('PDF_HEADER_OCR','1')
         stamp=str(model.stat().st_mtime_ns) if model.is_file() else 'none'
-        cache=self.base/'cache'/'classification-v4'/(digest+'_'+mode+'_'+stamp+'.json')
+        cache=self.base/'cache'/'classification-v5'/(digest+'_'+mode+'_'+stamp+'.json')
         if cache.exists(): detected=json.loads(cache.read_text())
         else:
-            previous_path=self.base/'cache'/'classification-v3'/cache.name
+            previous_path=self.base/'cache'/'classification-v4'/cache.name
             previous=json.loads(previous_path.read_text()) if previous_path.exists() else None
+            if previous and previous.get('year_basis')!='manual_header': previous=None
             detected=classification_metadata(source,ocr=mode not in ('0','false','no'),previous=previous)
             atomic_write(cache,json.dumps(detected,ensure_ascii=False).encode())
         metadata={k:item.get(k) for k in ('year','publication_date','year_verified','year_basis','year_evidence','bulletin_number')}
@@ -369,10 +368,11 @@ class Pipeline:
                 source=Path(row['local_path'])
                 if not source.is_file(): continue
                 digest=sha256_file(source)
-                cache=self.base/'cache'/'classification-v4'/(digest+'_'+mode+'_'+stamp+'.json')
+                cache=self.base/'cache'/'classification-v5'/(digest+'_'+mode+'_'+stamp+'.json')
                 if not cache.exists() and digest not in tasks:
-                    previous_path=self.base/'cache'/'classification-v3'/cache.name
+                    previous_path=self.base/'cache'/'classification-v4'/cache.name
                     previous=json.loads(previous_path.read_text()) if previous_path.exists() else None
+                    if previous and previous.get('year_basis')!='manual_header': previous=None
                     tasks[digest]=(str(source),str(cache),mode not in ('0','false','no'),previous)
             if tasks:
                 log.info('Verificar %s cabeçalhos em %s processos',len(tasks),workers)

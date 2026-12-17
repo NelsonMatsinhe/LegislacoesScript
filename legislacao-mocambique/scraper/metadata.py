@@ -9,6 +9,7 @@ from .utils import norm, safe_year
 
 MONTHS = 'janeiro fevereiro marco abril maio junho julho agosto setembro outubro novembro dezembro'.split()
 DATE = re.compile(r'\b(\d{1,2})\s+de\s+('+'|'.join(MONTHS)+r')\s+(?:de\s+)?((?:19|20)\d{2})\b')
+ISSUE_DATE = re.compile(r'\b(\d{1,2})\s+(?:de\s+)?('+'|'.join(MONTHS)+r'|mai)\s+(?:de\s+)?((?:19|20)\d{2})\b')
 NUMERIC_DATE = re.compile(r'\b(\d{1,2})[./-](\d{1,2})[./-]((?:19|20)\d{2})\b')
 SERIES = re.compile(r'\b(I{1,3})\s+SERIE\b|\bSERIE\s+(I{1,3})\b')
 INSTRUMENT = re.compile(r'^\s*(?:lei|decreto(?: lei| presidencial)?|diploma ministerial|resolucao|circular|aviso|despacho|directiva)\s*(?:n[.º°o\s]*|numero\s*)?\d+(?:\s*/\s*[a-z]+)*\s*/\s*((?:19|20)\d{2})\b', re.I)
@@ -35,6 +36,21 @@ def header_metadata(text, *, bulletin=False):
     # Em excertos, a primeira linha pode conter apenas a data e a página.
     # As referências dentro do artigo seguinte não são datas da edição.
     first = text.strip().splitlines()[0] if text.strip() else ''
+    # A linha superior com dia da semana identifica a emissão. Não misturar
+    # com datas de despachos que já aparecem nas colunas inferiores da capa.
+    first_plain = norm(first)
+    if is_br and re.match(r'^(?:segunda|terca|quarta|quinta|sexta|sabado|domingo)\b', first_plain):
+        stamps = list(ISSUE_DATE.finditer(first_plain))
+        if len(stamps) == 1:
+            match = stamps[0]
+            month = 'maio' if match[2] == 'mai' else match[2]
+            try:
+                issued = date(int(match[3]), MONTHS.index(month)+1, int(match[1]))
+            except ValueError:
+                pass
+            else:
+                result.update(year=issued.year, publication_date=issued.isoformat(), year_evidence=match.group())
+                return result
     stamp = re.fullmatch(r'(.+?)\s{2,}(\d{1,6})', first.strip())
     if stamp and DATE.fullmatch(norm(stamp[1])) and re.search(r'(?im)^\s*artigo\s+\d+', text):
         text = stamp[1]

@@ -1,5 +1,27 @@
 # Legislação de Moçambique — recolha e arquivo
 
+## Receber PDFs encontrados manualmente
+
+Coloque os PDFs na pasta `data/entrada`, dentro do projecto. Também pode usar subpastas. A entrada aceita ficheiros `.pdf` e `.PDF`. Os originais ficam nessa pasta e a cópia organizada vai para o arquivo. O cabeçalho e o OCR determinam ano, mês, série e número, seguindo o padrão `2026/01 janeiro/series-ii/br-series-ii-20-01-2026-n.º-12--<hash>.pdf`.
+
+Para verificar a pasta uma vez, execute
+
+```bash
+.venv/bin/python main.py inbox
+```
+
+Para continuar a verificar enquanto procura mais documentos, execute
+
+```bash
+./organizar-entrada.sh
+```
+
+O organizador verifica a entrada a cada 30 segundos. Pare com Ctrl+C e volte a executar para continuar. Ficheiros com alteração nos últimos cinco segundos aguardam o ciclo seguinte. Duplicados de conteúdo reutilizam o arquivo. Documentos sem confirmação suficiente ficam em revisão. Documentos anteriores a 2025 ficam fora da selecção e os originais são preservados. Versões diferentes continuam disponíveis, mesmo quando pertencem ao mesmo diploma.
+
+O relatório por ficheiro está em `data/reports/entrada-manual.json`. Os estados `already_processed`, `waiting` e `error` indicam, respectivamente, conteúdo recebido antes, ficheiro recente ou em escrita e falha de leitura. Consulte `destination` para o destino. Uma leitura falhada é tentada de novo na próxima passagem. Use `--retry-review` para repetir também a classificação de conteúdo já recebido, por exemplo depois de instalar o modelo OCR.
+
+Pode escolher outra pasta com `.venv/bin/python main.py inbox --folder /caminho/Downloads --watch`. Escolha uma pasta separada das pastas do arquivo. A recepção é local e não precisa de acesso ao portal de origem.
+
 Aplicação Python para descobrir, descarregar, verificar, extrair texto e catalogar PDFs públicos. Inclui adaptadores INM, Banco de Moçambique, API pública da Autoridade Tributária e portais HTML/WordPress (PDF, SDM e WPDM).
 
 ## Executar

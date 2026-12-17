@@ -84,6 +84,11 @@ def main():
     pr=sub.add_parser("probe"); pr.add_argument("--output",default="portais.json"); pr.add_argument("--source", help="ID(s) de fonte separados por virgula")
     g=sub.add_parser("diagnose"); g.add_argument("url")
     i=sub.add_parser("import-pdf"); i.add_argument("folder"); i.add_argument("--year",type=int,default=None)
+    inbox=sub.add_parser('inbox',help='Organizar PDFs da pasta de entrada manual')
+    inbox.add_argument('--folder',type=Path,help='Pasta alternativa de entrada')
+    inbox.add_argument('--watch',action='store_true',help='Continuar a verificar a pasta')
+    inbox.add_argument('--interval',type=int,default=30)
+    inbox.add_argument('--retry-review',action='store_true',help='Rever novamente PDFs já recebidos')
     a=sub.add_parser("add-source"); a.add_argument("--name",required=True); a.add_argument("--url",required=True); a.add_argument("--kind",default="generic")
     m=sub.add_parser("monitor"); m.add_argument("--interval",type=int,default=3600); m.add_argument("--pages",type=int,default=8); m.add_argument("--once",action="store_true"); m.add_argument("--source",help="ID(s) de fonte separados por virgula")
     sub.add_parser("setup-ocr",help="Instalar modelo OCR português para verificar cabeçalhos")
@@ -179,6 +184,19 @@ def main():
                     log.exception("Falha em %s ano=%s",src.name,y)
             if not completed: continue
             log.info("%s: %s registos (%s)",src.name,total,",".join(map(str,years)))
+    elif args.cmd=='inbox':
+        from scraper.inbox import Inbox
+        try:
+            while True:
+                results=Inbox(pipe).collect(args.folder,args.retry_review)
+                for result in results: print(json.dumps(result,ensure_ascii=False),flush=True)
+                build_report(pipe.db,BASE)
+                if not args.watch: break
+                time.sleep(max(10,args.interval))
+        except KeyboardInterrupt:
+            print('Entrada manual interrompida. Progresso guardado.')
+        finally:
+            pipe.client.close()
     elif args.cmd=="import-pdf":
         log.info("Importados: %s",pipe.import_pdfs(args.folder,args.year))
     elif args.cmd=="diagnose":
